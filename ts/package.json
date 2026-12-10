@@ -1,0 +1,19 @@
+{
+  "name": "@patask/bridge-sdk",
+  "version": "0.3.1",
+  "description": "Zero-dependency TypeScript/JavaScript SDK for connecting desktop, CAD, IDE, web, or creative tools directly to PaTask.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc"
+  },
+  "license": "MIT"
+}

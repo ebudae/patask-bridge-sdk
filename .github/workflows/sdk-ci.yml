@@ -1,0 +1,84 @@
+name: PaTask Bridge SDK CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpp17-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libcurl dev headers
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+      - name: Compile & run C++17 Core (zero-dep -Werror)
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Werror -Icpp/include cpp/examples/bridge_core_smoke.cpp -o /tmp/smoke_nodep
+          /tmp/smoke_nodep
+      - name: Compile & run C++17 Core (libcurl + CMake)
+        run: |
+          cmake -S cpp -B /tmp/cpp_build -DPATASK_BRIDGE_CORE_USE_CURL=ON -DPATASK_BRIDGE_CORE_BUILD_EXAMPLES=ON
+          cmake --build /tmp/cpp_build
+          /tmp/cpp_build/bridge_core_smoke
+
+  python-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install patask-bridge editable and run security & CAD/3D pack checks
+        run: |
+          pip install -e ./python
+          PYTHONPATH=. python3 - <<'PY'
+          import tempfile
+          from pathlib import Path
+          from patask_bridge.client import PataskBridgeClient, is_safe_bridge_url, is_safe_derived_browser_url
+          import packs.cad_3d.fusion360_bridge as fmod
+          import packs.cad_3d.maya_bridge as mmod
+
+          assert is_safe_bridge_url("https://api.patask.app", allow_query_or_fragment=False)
+          assert is_safe_bridge_url("http://localhost:8000", allow_query_or_fragment=False)
+          for bad in [
+              "http://localhost:80@evil.com",
+              "http://@localhost:8000",
+              "http://localhost:abc",
+              "https://u:p@evil.com",
+              "file:///etc/passwd",
+              "javascript:alert(1)",
+          ]:
+              assert not is_safe_bridge_url(bad), bad
+          assert not is_safe_derived_browser_url("https://api.patask.app", "http://localhost:5173/connect")
+
+          fbridge = fmod.build_fusion360_bridge()
+          assert len(fbridge.build_capabilities()) >= 3
+          # Ensure cad.export_step is mutating and sanitizes path traversal
+          exp_spec = next(c for c in fbridge.build_capabilities() if c["action"] == "cad.export_step")
+          assert exp_spec["mutating"] is True
+          ok, res, err = fbridge._execute_single("cad.export_step", {"filename": "../../etc/pwn.step", "upload_to_patask": False})
+          assert ok and err is None and "/" not in res["filename"] and ".." not in res["filename"]
+
+          assert len(mmod.build_maya_bridge().build_capabilities()) >= 3
+          print("PYTHON_CI_OK")
+          PY
+
+  typescript-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Typecheck & build @patask/bridge-sdk
+        working-directory: ts
+        run: |
+          npm install --no-save --ignore-scripts typescript@5.8.3
+          ./node_modules/.bin/tsc -p tsconfig.json
+          test -f dist/index.js && test -f dist/index.d.ts

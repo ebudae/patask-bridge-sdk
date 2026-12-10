@@ -1,0 +1,13 @@
+# Build & package outputs
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+node_modules/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
