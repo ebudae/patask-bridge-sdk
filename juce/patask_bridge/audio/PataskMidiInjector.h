@@ -23,6 +23,8 @@ public:
     void prepare(double sr)
     {
         sampleRate.store((std::isfinite(sr) && sr > 8000.0 && sr <= 768000.0) ? sr : 44100.0);
+        scratchMidi.ensureSize(4096);
+        cancelPendingWithoutAllNotesOff();
     }
 
     void scheduleNotes(const std::vector<ScheduledNoteSpec>& notes)
@@ -31,8 +33,9 @@ public:
             return;
 
         const double sr = sampleRate.load();
+        const uint64_t myGen = cancelGeneration.load(std::memory_order_acquire);
         std::lock_guard<std::mutex> lock(mutex);
-        if (hasPending.load(std::memory_order_relaxed))
+        if (hasPending.load(std::memory_order_relaxed) && scheduledGeneration == myGen && nextEventIdx > 0)
             pendingAllNotesOff.store(true, std::memory_order_release);
         events.clear();
         nextEventIdx = 0;
@@ -59,35 +62,87 @@ public:
             return a.sampleOffset < b.sampleOffset;
         });
 
-        hasPending.store(true, std::memory_order_release);
+        if (cancelGeneration.load(std::memory_order_acquire) == myGen)
+        {
+            scheduledGeneration = myGen;
+            hasPending.store(true, std::memory_order_release);
+        }
+        else
+        {
+            events.clear();
+            hasPending.store(false, std::memory_order_release);
+        }
+    }
+
+    /**
+     * Strictly lock-free & RT-safe cancellation of any pending AI MIDI notes without
+     * arming CC123 All-Notes-Off (for audio-thread reset/bypass/panic paths that
+     * already flush active synth voices directly).
+     */
+    void cancelPendingWithoutAllNotesOff() noexcept
+    {
+        cancelGeneration.fetch_add(1, std::memory_order_acq_rel);
+        pendingAllNotesOff.store(false, std::memory_order_release);
+        hasPending.store(false, std::memory_order_release);
+    }
+
+    /**
+     * Drains any bridge-requested All-Notes-Off flag so a synth can flush active
+     * voices strictly BEFORE sample-0 host/keyboard/AI NoteOn events are processed.
+     */
+    bool consumePendingAllNotesOff() noexcept
+    {
+        return pendingAllNotesOff.exchange(false, std::memory_order_acq_rel);
     }
 
     void stopAllNotes()
     {
+        cancelGeneration.fetch_add(1, std::memory_order_acq_rel);
+        hasPending.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(mutex);
             events.clear();
             nextEventIdx = 0;
             cursor = 0;
-            hasPending.store(false, std::memory_order_release);
         }
         pendingAllNotesOff.store(true, std::memory_order_release);
     }
 
     void injectIntoBlock(juce::MidiBuffer& midiMessages, int numSamples)
     {
-        if (pendingAllNotesOff.exchange(false))
+        if (pendingAllNotesOff.exchange(false, std::memory_order_acq_rel))
         {
-            for (int ch = 1; ch <= 16; ++ch)
-                midiMessages.addEvent(juce::MidiMessage::allNotesOff(ch), 0);
+            if (midiMessages.isEmpty())
+            {
+                for (int ch = 1; ch <= 16; ++ch)
+                    midiMessages.addEvent(juce::MidiMessage::allNotesOff(ch), 0);
+            }
+            else
+            {
+                // Prepend CC123 strictly BEFORE any sample-0 host/keyboard NoteOn events!
+                scratchMidi.clear();
+                for (int ch = 1; ch <= 16; ++ch)
+                    scratchMidi.addEvent(juce::MidiMessage::allNotesOff(ch), 0);
+                for (const auto meta : midiMessages)
+                    scratchMidi.addEvent(meta.data, meta.numBytes, meta.samplePosition);
+                midiMessages.swapWith(scratchMidi);
+            }
         }
 
-        if (!hasPending.load(std::memory_order_relaxed))
+        if (!hasPending.load(std::memory_order_acquire))
             return;
 
         std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
         if (!lock.owns_lock())
             return;
+
+        if (scheduledGeneration != cancelGeneration.load(std::memory_order_acquire))
+        {
+            nextEventIdx = events.size();
+            cursor = 0;
+            hasPending.store(false, std::memory_order_release);
+            return;
+        }
 
         const juce::int64 blockStart = cursor;
         const juce::int64 blockEnd = blockStart + numSamples;
@@ -105,7 +160,7 @@ public:
         {
             cursor = 0;
             nextEventIdx = 0;
-            hasPending.store(false, std::memory_order_relaxed);
+            hasPending.store(false, std::memory_order_release);
         }
     }
 
@@ -222,6 +277,9 @@ private:
     std::vector<Event> events;
     size_t nextEventIdx { 0 };
     juce::int64 cursor { 0 };
+    uint64_t scheduledGeneration { 0 };
+    juce::MidiBuffer scratchMidi;
+    std::atomic<uint64_t> cancelGeneration { 0 };
     std::atomic<bool> hasPending { false };
     std::atomic<bool> pendingAllNotesOff { false };
 };
