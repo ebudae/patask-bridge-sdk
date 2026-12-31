@@ -35,8 +35,9 @@ public:
         const double sr = sampleRate.load();
         const uint64_t myGen = cancelGeneration.load(std::memory_order_acquire);
         std::lock_guard<std::mutex> lock(mutex);
-        if (hasPending.load(std::memory_order_relaxed) && scheduledGeneration == myGen && nextEventIdx > 0)
-            pendingAllNotesOff.store(true, std::memory_order_release);
+        const bool needAllNotesOff = hasPending.load(std::memory_order_acquire)
+            && scheduledGeneration == myGen
+            && nextEventIdx > 0;
         events.clear();
         nextEventIdx = 0;
         cursor = 0;
@@ -65,6 +66,8 @@ public:
         if (cancelGeneration.load(std::memory_order_acquire) == myGen)
         {
             scheduledGeneration = myGen;
+            if (needAllNotesOff)
+                armAllNotesOffForGeneration(myGen);
             hasPending.store(true, std::memory_order_release);
         }
         else
@@ -82,7 +85,7 @@ public:
     void cancelPendingWithoutAllNotesOff() noexcept
     {
         cancelGeneration.fetch_add(1, std::memory_order_acq_rel);
-        pendingAllNotesOff.store(false, std::memory_order_release);
+        allNotesOffGeneration.store(0, std::memory_order_release);
         hasPending.store(false, std::memory_order_release);
     }
 
@@ -92,12 +95,13 @@ public:
      */
     bool consumePendingAllNotesOff() noexcept
     {
-        return pendingAllNotesOff.exchange(false, std::memory_order_acq_rel);
+        const uint64_t gen = allNotesOffGeneration.exchange(0, std::memory_order_acq_rel);
+        return gen != 0 && gen == cancelGeneration.load(std::memory_order_acquire);
     }
 
     void stopAllNotes()
     {
-        cancelGeneration.fetch_add(1, std::memory_order_acq_rel);
+        const uint64_t stopGen = cancelGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
         hasPending.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -105,12 +109,12 @@ public:
             nextEventIdx = 0;
             cursor = 0;
         }
-        pendingAllNotesOff.store(true, std::memory_order_release);
+        armAllNotesOffForGeneration(stopGen);
     }
 
     void injectIntoBlock(juce::MidiBuffer& midiMessages, int numSamples)
     {
-        if (pendingAllNotesOff.exchange(false, std::memory_order_acq_rel))
+        if (consumePendingAllNotesOff())
         {
             if (midiMessages.isEmpty())
             {
@@ -272,6 +276,19 @@ private:
         juce::MidiMessage message;
     };
 
+    void armAllNotesOffForGeneration(uint64_t gen) noexcept
+    {
+        if (gen == 0)
+            return;
+        uint64_t cur = allNotesOffGeneration.load(std::memory_order_acquire);
+        while (cancelGeneration.load(std::memory_order_acquire) == gen && cur < gen)
+        {
+            if (allNotesOffGeneration.compare_exchange_weak(
+                    cur, gen, std::memory_order_acq_rel, std::memory_order_acquire))
+                break;
+        }
+    }
+
     std::atomic<double> sampleRate { 44100.0 };
     std::mutex mutex;
     std::vector<Event> events;
@@ -279,9 +296,9 @@ private:
     juce::int64 cursor { 0 };
     uint64_t scheduledGeneration { 0 };
     juce::MidiBuffer scratchMidi;
-    std::atomic<uint64_t> cancelGeneration { 0 };
+    std::atomic<uint64_t> cancelGeneration { 1 };
     std::atomic<bool> hasPending { false };
-    std::atomic<bool> pendingAllNotesOff { false };
+    std::atomic<uint64_t> allNotesOffGeneration { 0 };
 };
 
 } // namespace patask
